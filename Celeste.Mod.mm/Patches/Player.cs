@@ -3,6 +3,7 @@
 
 using Celeste.Mod;
 using Celeste.Mod.Core;
+using Celeste.Mod.Entities;
 using Microsoft.Xna.Framework;
 using Monocle;
 using MonoMod;
@@ -30,6 +31,7 @@ namespace Celeste {
         private static int diedInGBJ = 0;
         private int framesAlive;
         private Level level;
+        private HashSet<Triggerable> triggerablesInside;
 
         public IntroTypes? OverrideIntroType;
 
@@ -159,6 +161,33 @@ namespace Celeste {
             return Scene.CollideCheck<Water>(bounds);
         }
 
+        public void _CheckTriggerables() {
+            // ignore StReflectionFall since triggers do the same thing
+            if (StateMachine.State == StReflectionFall) return;
+            // create if required
+            triggerablesInside ??= new HashSet<Triggerable>();
+            // emulates Trigger functionality on any entities with the tracked Triggerable component
+            foreach (Triggerable triggerable in Scene.Tracker.GetComponents<Triggerable>()) {
+                bool wasInside = triggerable.PlayerIsInside;
+                bool isInside = triggerable.Check(this);
+                if (isInside && !wasInside) {
+                    triggerablesInside.Add(triggerable);
+                } else if (!isInside && wasInside) {
+                    triggerablesInside.Remove(triggerable);
+                }
+            }
+        }
+
+        public void _CleanUpTriggerables() {
+            if (triggerablesInside == null || triggerablesInside.Count <= 0) return;
+
+            foreach (Triggerable item in triggerablesInside) {
+                item.InvokeOnLeave(this);
+            }
+
+            triggerablesInside.Clear();
+        }
+
         private extern void orig_UpdateSprite();
         private void UpdateSprite() {
             orig_UpdateSprite();
@@ -244,6 +273,10 @@ namespace Celeste {
         private extern void OnCollideV(CollisionData data);
 
         [MonoModIgnore]
+        [PatchPlayerRemoved]
+        private extern void Removed(Scene scene);
+
+        [MonoModIgnore]
         [PatchPlayerClimbBegin]
         private extern void ClimbBegin();
 
@@ -264,7 +297,7 @@ namespace Celeste {
                 return wasDashB ? NormalBadelineHairColor : UsedBadelineHairColor;
             return wasDashB ? NormalHairColor : UsedHairColor;
         }
-        
+
         /// <summary>
         /// Adds a new state to this player with the given behaviour, and returns the index of the new state.
         ///
@@ -308,6 +341,7 @@ namespace Celeste {
             if (!(patch_Engine.NextScene is Pico8.Emulator) && !(patch_Engine.NextScene is OverworldReflectionsFall)) {
                 // make sure references to the previous level don't leak if hot reloading inside of a trigger.
                 triggersInside?.Clear();
+                triggerablesInside?.Clear();
                 temp?.Clear();
                 level = null;
             }
@@ -332,7 +366,7 @@ namespace Celeste {
         [MonoModIgnore]
         [PatchPlayerApproachMaxMove]
         private extern int DummyUpdate();
-        
+
         [MonoModIgnore]
         [PatchPlayerApproachMaxMove]
         private extern int NormalUpdate();
@@ -445,6 +479,12 @@ namespace MonoMod {
     class PatchPlayerClimbBegin : Attribute { }
 
     /// <summary>
+    /// Patches the method to un-hardcode the FMOD event string used to play the grab sound effect.
+    /// </summary>
+    [MonoModCustomMethodAttribute(nameof(MonoModRules.PatchPlayerRemoved))]
+    class PatchPlayerRemoved : Attribute { }
+
+    /// <summary>
     /// Patches the method to un-hardcode the FMOD event string used to play the walljump sound effect.
     /// </summary>
     [MonoModCustomMethodAttribute(nameof(MonoModRules.PatchPlayerOrigWallJump))]
@@ -456,7 +496,7 @@ namespace MonoMod {
     /// </summary>
     [MonoModCustomMethodAttribute(nameof(MonoModRules.PatchPlayerCtor))]
     class PatchPlayerCtorAttribute : Attribute { }
-    
+
     /// <summary>
     /// Patches the method to fix puffer boosts breaking on respawn.
     /// </summary>
@@ -464,7 +504,7 @@ namespace MonoMod {
     class PatchPlayerExplodeLaunchAttribute : Attribute { }
 
     /// <summary>
-    /// Patches the method to fix float jank when calculationg Calc.ApproachTo maxMove values
+    /// Patches the method to fix float jank when calculating Calc.ApproachTo maxMove values
     /// </summary>
     [MonoModCustomMethodAttribute(nameof(MonoModRules.PatchPlayerApproachMaxMove))]
     class PatchPlayerApproachMaxMoveAttribute : Attribute { }
@@ -472,40 +512,47 @@ namespace MonoMod {
     static partial class MonoModRules {
 
         public static void PatchPlayerOrigUpdate(ILContext context, CustomAttribute attrib) {
-            MethodDefinition m_IsOverWater = context.Method.DeclaringType.FindMethod("System.Boolean _IsOverWater()");
+            MethodReference m_IsOverWater = context.Method.DeclaringType.FindMethod("System.Boolean _IsOverWater()");
+            MethodReference m_CheckTriggerables = context.Method.DeclaringType.FindMethod("System.Void _CheckTriggerables()");
+            ILCursor cursor = new ILCursor(context);
+            ILLabel label = null;
 
-            bool found = false;
+            // turn "if (Speed.Y < 0f && Speed.Y >= -60f)" into "if (Speed.Y < 0f && Speed.Y >= -60f && _IsOverWater())"
 
-            Mono.Collections.Generic.Collection<Instruction> instrs = context.Body.Instructions;
-            ILProcessor il = context.Body.GetILProcessor();
-            for (int instri = 0; instri < instrs.Count - 4; instri++) {
-                // turn "if (Speed.Y < 0f && Speed.Y >= -60f)" into "if (Speed.Y < 0f && Speed.Y >= -60f && _IsOverWater())"
+            // 0: ldarg.0
+            // 1: ldflda Celeste.Player::Speed
+            // 2: ldfld Vector2::Y
+            // 3: ldc.r4 -60
+            // 4: blt.un [instruction after if]
+            // 5: ldarg.0
+            // 6: call Player::_IsOverWater
+            // 7: brfalse [instruction after if]
+            cursor.GotoNext(MoveType.After,
+                instr => instr.MatchLdarg0(),
+                instr => instr.MatchLdflda("Celeste.Player", "Speed"),
+                instr => instr.MatchLdfld("Microsoft.Xna.Framework.Vector2", "Y"),
+                instr => instr.MatchLdcR4(-60f),
+                instr => instr.MatchBltUn(out label));
+            cursor.EmitLdarg0();
+            cursor.EmitCall(m_IsOverWater);
+            cursor.EmitBrfalse(label);
 
-                // 0: ldarg.0
-                // 1: ldflda Celeste.Player::Speed
-                // 2: ldfld Vector2::Y
-                // 3: ldc.r4 -60
-                // 4: blt.un [instruction after if]
-                // 5: ldarg.0
-                // 6: call Player::_IsOverWater
-                // 7: brfalse [instruction after if]
-                if (instrs[instri].OpCode == OpCodes.Ldarg_0
-                    && instrs[instri + 1].MatchLdflda("Celeste.Player", "Speed")
-                    && instrs[instri + 2].MatchLdfld("Microsoft.Xna.Framework.Vector2", "Y")
-                    && instrs[instri + 3].MatchLdcR4(-60f)
-                    && instrs[instri + 4].OpCode == OpCodes.Blt_Un
-                ) {
-                    instrs.Insert(instri + 5, il.Create(OpCodes.Ldarg_0));
-                    instrs.Insert(instri + 6, il.Create(OpCodes.Call, m_IsOverWater));
-                    instrs.Insert(instri + 7, il.Create(OpCodes.Brfalse, instrs[instri + 4].Operand));
-                    found = true;
-                }
-            }
+            // add call to _CheckTriggerable before doing triggers
 
-
-            if (!found) {
-                throw new Exception("Call to Player.Speed.Y not found in " + context.Method.FullName + "!");
-            }
+            // "if (StateMachine.State != 18)"
+            // 0: ldarg.0
+            // 1: ldfld Celeste.Player::StateMachine
+            // 2: callvirt Monocle.StateMachine::get_State
+            // 3: ldc.i4.s 18 (StReflectionFall)
+            // 4: beq
+            cursor.GotoNext(MoveType.AfterLabel,
+                instr => instr.MatchLdarg0(),
+                instr => instr.MatchLdfld("Celeste.Player", "StateMachine"),
+                instr => instr.MatchCallvirt("Monocle.StateMachine", "get_State"),
+                instr => instr.MatchLdcI4(_Player.StReflectionFall),
+                instr => instr.MatchBeq(out _));
+            cursor.EmitLdarg0();
+            cursor.EmitCall(m_CheckTriggerables);
         }
 
         public static void PatchPlayerBeforeUpTransition(ILContext context, CustomAttribute attrib) {
@@ -554,7 +601,7 @@ namespace MonoMod {
                     IL_040c: ldarg.0
                     IL_040d: callvirt instance int32 Celeste.Platform::GetLandSoundIndex(class Monocle.Entity)
                     IL_0412: stloc.s 5
-                and get the variable index of num2  
+                and get the variable index of num2
             */
             int loc_landSoundIdx = -1;
             cursor.GotoNext(MoveType.After,
@@ -578,6 +625,25 @@ namespace MonoMod {
 
             cursor.GotoNext(MoveType.After, instr => instr.MatchLdloc(loc_landSoundIdx));
             cursor.Emit(OpCodes.Call, m_SurfaceIndex_GetSoundParamFromIndex);
+        }
+
+        public static void PatchPlayerRemoved(ILContext context, CustomAttribute attrib) {
+            MethodReference m_CleanUpTriggerables = context.Method.DeclaringType.FindMethod("System.Void _CleanUpTriggerables()");
+            ILCursor cursor = new ILCursor(context);
+
+            // Add call to "_CleanUpTriggerables()" before "foreach (Trigger item in triggersInside)"
+
+            // ldarg.0
+            // ldfld class [System.Core]System.Collections.Generic.HashSet`1<class Celeste.Trigger> Celeste.Player::triggersInside
+            // callvirt instance valuetype [System.Core]System.Collections.Generic.HashSet`1/Enumerator<!0> class [System.Core]System.Collections.Generic.HashSet`1<class Celeste.Trigger>::GetEnumerator()
+            // stloc.0
+            cursor.GotoNext(MoveType.AfterLabel,
+                instr => instr.MatchLdarg0(),
+                instr => instr.MatchLdfld("Celeste.Player", "triggersInside"),
+                instr => instr.MatchCallvirt(out _),
+                instr => instr.MatchStloc0());
+            cursor.EmitLdarg0();
+            cursor.EmitCall(m_CleanUpTriggerables);
         }
 
         public static void PatchPlayerClimbBegin(ILContext context, CustomAttribute attrib) {
